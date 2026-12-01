@@ -7,6 +7,16 @@ using System.Collections.Generic;
 [CustomEditor(typeof(DroidekaRig))]
 public class DroidekaRigEditor : Editor
 {
+    private bool isAnimating;
+    private float targetProgress;
+    private double lastUpdateTime;
+    private DroidekaRig animatedRig;
+
+    private void OnDisable()
+    {
+        StopAnimation();
+    }
+
     public override void OnInspectorGUI()
     {
         DrawDefaultInspector();
@@ -14,40 +24,44 @@ public class DroidekaRigEditor : Editor
         DroidekaRig rig = (DroidekaRig)target;
 
         EditorGUILayout.Space(15);
+
         EditorGUILayout.LabelField(
             "Pose Capture",
             EditorStyles.boldLabel
         );
 
-        if (GUILayout.Button(
-            "Capture Deployed Pose",
-            GUILayout.Height(30)))
+        using (new EditorGUI.DisabledScope(isAnimating))
         {
-            RecordChanges(rig, "Capture Deployed Pose");
-            rig.CaptureDeployedPose();
-            SaveChanges(rig);
+            if (GUILayout.Button(
+                "Capture Deployed Pose",
+                GUILayout.Height(30)))
+            {
+                RecordChanges(rig, "Capture Deployed Pose");
+                rig.CaptureDeployedPose();
+                SaveChanges(rig);
+            }
+
+            EditorGUILayout.LabelField(
+                rig.deployedCaptured
+                    ? "Deployed pose saved"
+                    : "Deployed pose not captured"
+            );
+
+            if (GUILayout.Button(
+                "Capture Folded Pose",
+                GUILayout.Height(30)))
+            {
+                RecordChanges(rig, "Capture Folded Pose");
+                rig.CaptureFoldedPose();
+                SaveChanges(rig);
+            }
+
+            EditorGUILayout.LabelField(
+                rig.foldedCaptured
+                    ? "Folded pose saved"
+                    : "Folded pose not captured"
+            );
         }
-
-        EditorGUILayout.LabelField(
-            rig.deployedCaptured
-                ? "Deployed pose saved"
-                : "Deployed pose not captured"
-        );
-
-        if (GUILayout.Button(
-            "Capture Folded Pose",
-            GUILayout.Height(30)))
-        {
-            RecordChanges(rig, "Capture Folded Pose");
-            rig.CaptureFoldedPose();
-            SaveChanges(rig);
-        }
-
-        EditorGUILayout.LabelField(
-            rig.foldedCaptured
-                ? "Folded pose saved"
-                : "Folded pose not captured"
-        );
 
         EditorGUILayout.Space(15);
 
@@ -76,31 +90,142 @@ public class DroidekaRigEditor : Editor
             );
 
             if (EditorGUI.EndChangeCheck())
+            {
+                StopAnimation();
                 Preview(rig, value);
+            }
 
             EditorGUILayout.BeginHorizontal();
 
-            if (GUILayout.Button("Deploy"))
-                Preview(rig, 0f);
+            if (GUILayout.Button(
+                "Deploy",
+                GUILayout.Height(30)))
+            {
+                AnimateTo(rig, 0f);
+            }
 
-            if (GUILayout.Button("Fold"))
-                Preview(rig, 1f);
+            if (GUILayout.Button(
+                "Fold",
+                GUILayout.Height(30)))
+            {
+                AnimateTo(rig, 1f);
+            }
 
             EditorGUILayout.EndHorizontal();
 
-            if (Application.isPlaying)
+            if (isAnimating)
             {
-                EditorGUILayout.Space(10);
+                if (GUILayout.Button("Stop Animation"))
+                    StopAnimation();
 
-                if (GUILayout.Button("Animate Transformation"))
-                    rig.Toggle();
+                EditorGUILayout.HelpBox(
+                    targetProgress > 0.5f
+                        ? "Folding..."
+                        : "Deploying...",
+                    MessageType.Info
+                );
             }
         }
     }
 
-    private void Preview(DroidekaRig rig, float value)
+    private void AnimateTo(
+        DroidekaRig rig,
+        float destination)
     {
-        RecordChanges(rig, "Preview Transformation");
+        // Use the existing runtime animation in Play mode.
+        if (Application.isPlaying)
+        {
+            if (destination > 0.5f)
+                rig.Fold();
+            else
+                rig.Deploy();
+
+            return;
+        }
+
+        // Record Undo only once, before animation begins.
+        if (!isAnimating)
+        {
+            RecordChanges(
+                rig,
+                "Animate Transformation",
+                true
+            );
+        }
+
+        animatedRig = rig;
+        targetProgress = destination;
+        lastUpdateTime = EditorApplication.timeSinceStartup;
+
+        isAnimating = true;
+
+        // Prevent duplicate subscriptions.
+        EditorApplication.update -= UpdateAnimation;
+        EditorApplication.update += UpdateAnimation;
+    }
+
+    private void UpdateAnimation()
+    {
+        if (!animatedRig ||
+            EditorApplication.isPlayingOrWillChangePlaymode)
+        {
+            StopAnimation();
+            return;
+        }
+
+        double currentTime =
+            EditorApplication.timeSinceStartup;
+
+        float deltaTime =
+            (float)(currentTime - lastUpdateTime);
+
+        lastUpdateTime = currentTime;
+
+        float duration = Mathf.Max(
+            0.01f,
+            animatedRig.transformationDuration
+        );
+
+        float nextProgress = Mathf.MoveTowards(
+            animatedRig.progress,
+            targetProgress,
+            deltaTime / duration
+        );
+
+        animatedRig.ApplyPose(nextProgress);
+
+        SceneView.RepaintAll();
+        Repaint();
+
+        if (Mathf.Approximately(
+            nextProgress,
+            targetProgress))
+        {
+            animatedRig.ApplyPose(targetProgress);
+            StopAnimation();
+        }
+    }
+
+    private void StopAnimation()
+    {
+        EditorApplication.update -= UpdateAnimation;
+
+        if (isAnimating && animatedRig)
+            SaveChanges(animatedRig);
+
+        isAnimating = false;
+        animatedRig = null;
+    }
+
+    private void Preview(
+        DroidekaRig rig,
+        float value)
+    {
+        RecordChanges(
+            rig,
+            "Preview Transformation"
+        );
+
         rig.ApplyPose(value);
         SaveChanges(rig);
 
@@ -109,9 +234,11 @@ public class DroidekaRigEditor : Editor
 
     private void RecordChanges(
         DroidekaRig rig,
-        string action)
+        string action,
+        bool complete = false)
     {
         List<Object> objects = new List<Object>();
+
         objects.Add(rig);
 
         if (rig.joints != null)
@@ -123,7 +250,20 @@ public class DroidekaRigEditor : Editor
             }
         }
 
-        Undo.RecordObjects(objects.ToArray(), action);
+        if (complete)
+        {
+            Undo.RegisterCompleteObjectUndo(
+                objects.ToArray(),
+                action
+            );
+        }
+        else
+        {
+            Undo.RecordObjects(
+                objects.ToArray(),
+                action
+            );
+        }
     }
 
     private void SaveChanges(DroidekaRig rig)
@@ -156,5 +296,10 @@ public class DroidekaRigEditor : Editor
                 rig.gameObject.scene
             );
         }
+    }
+
+    public override bool RequiresConstantRepaint()
+    {
+        return isAnimating || Application.isPlaying;
     }
 }
